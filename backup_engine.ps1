@@ -1,4 +1,4 @@
-# ==============================================================================
+﻿# ==============================================================================
 # FIBS Resiliente - Motor de Execucao de Backup (backup_engine.ps1)
 # Executa 24/7 de forma consistente, online e com auto-recuperacao no boot
 # Compativel com Windows 7, 8, 10, 11 e Windows Server (2008 R2 a 2025)
@@ -14,7 +14,9 @@ param (
     [switch]$Manual,
     [switch]$ScheduledAudit,
     [switch]$TestNetworkAccess,
-    [switch]$ReopenPanel
+    [switch]$ReopenPanel,
+    [switch]$SendWelcomeEmail,
+    [switch]$ResetWelcomeState
 )
 
 # Windows 7 / Server 2008 R2 com PowerShell 2.0 + .NET 4.0+:
@@ -44,7 +46,7 @@ if ($PSVersionTable.CLRVersion.Major -lt 4 -and $env:MECSHIELD_CLR4_RELAUNCH -ne
 # Versao UNICA do motor. O LiveUpdate compara com o manifesto remoto e os testes
 # garantem que ela e igual a version.json, AssemblyInfo.cs e ao AppVersion do .iss.
 # (Versao divergente fazia o LiveUpdate reinstalar o pacote a cada 2 horas.)
-$script:EngineVersion = "2.2.79"
+$script:EngineVersion = "2.2.80"
 # Compatibilidade com clientes antigos no LiveUpdate: Invoke-TaskBackup
 
 try { Add-Type -AssemblyName System.Security -ErrorAction Stop } catch {}
@@ -812,6 +814,28 @@ function Convert-PlainPasswordsInConfig {
         }
     } catch {
         Log-Message "Aviso ao criptografar credenciais do config.json: $_"
+    }
+}
+
+# Reseta a flag de boas-vindas do fibs_state.json para que o motor reenvie
+# o e-mail de instalacao e check-up de saude na proxima rotina (ex.: apos atualizacao).
+function Reset-WelcomeEmailState {
+    try {
+        $stFile = Join-Path $scriptDir "fibs_state.json"
+        if (-not (Test-Path $stFile)) { return }
+        $st = Read-JsonStateSafe -Path $stFile
+        if ($null -ne $st) {
+            $st.WelcomeEmailSent = $false
+            if ($null -ne $st.PSObject.Properties["WelcomeEmailLastAttempt"]) {
+                $st.WelcomeEmailLastAttempt = $null
+            }
+            Invoke-WithMecLock -Name "State" -Script {
+                Save-JsonState -Path $stFile -Data $st -Depth 5
+            }
+            Log-Message "Estado de Boas-Vindas resetado: proxima rotina enviara o e-mail de confirmacao de instalacao/check-up."
+        }
+    } catch {
+        Log-Message "Aviso ao resetar estado de boas-vindas: $_"
     }
 }
 
@@ -2599,6 +2623,12 @@ function New-TaskNotificationState {
         PwrSeverity         = 0
         PwrCount            = -1
         PwrOkSince          = $null
+        # v2.2.80: aviso preventivo de espaco em disco (no maximo 2 e-mails, so volta se piorar)
+        LowSpaceSent        = 0
+        LowSpaceLast        = $null
+        LowSpaceSeverity    = 0
+        LowSpaceMetric      = -1
+        LowSpaceOkSince     = $null
     })
 }
 
@@ -2675,7 +2705,10 @@ function Send-BackupNotification {
         [string]$UnverifiedCopy = "",
         [int]$AlertSeverity = 1,
         [long]$AlertMetric = -1,
-        [string]$VisualHtml = ""
+        [string]$VisualHtml = "",
+        [string]$SpaceDrivesLabel = "",
+        [string]$SpaceBrief = "",
+        [bool]$SpaceAffectsBackup = $false
     )
     try {
         if ($null -eq $global:configData -or $null -eq $global:configData.Preferences) {
@@ -2704,7 +2737,10 @@ function Send-BackupNotification {
         # Estado anti-flood POR TAREFA. Antes era um estado unico para todas: o sucesso
         # de uma tarefa zerava o cooldown da outra (alerta a cada 2h alternando horas
         # pares/impares) e uma segunda falha diferente ficava escondida por 12h.
-        $state = Get-TaskNotificationState -TaskName $TaskName
+        # Para AVISO_ESPACO (saude do espaco dos discos do servidor), usa chave unica do
+        # servidor para garantir no maximo 2 e-mails no total (nunca 2 por tarefa).
+        $stateTaskKey = if ($Status -eq "AVISO_ESPACO") { "_SERVIDOR_ESPACO" } else { $TaskName }
+        $state = Get-TaskNotificationState -TaskName $stateTaskKey
 
         $isRecovery = $false
         $shouldSend = $false
@@ -2857,6 +2893,39 @@ function Send-BackupNotification {
                 $statusTitle = "ULTIMO LEMBRETE: O SERVIDOR CONTINUA DESLIGANDO SOZINHO"
                 $assunto = "[MEC Shield] Ultimo lembrete: servidor continua desligando sozinho - nao vamos repetir"
             }
+        } elseif ($Status -eq "AVISO_ESPACO") {
+            # v2.2.80: aviso preventivo de espaco livre baixo em disco local (ex.: C: apertado
+            # sem nenhuma rotina de backup apontada para ele). Mesma escada Zero Spam:
+            # no maximo 2 e-mails (agora e +7 dias) e depois silencio; so volta se piorar
+            # (atencao -> critico, ou queda adicional >= 2 GB livres).
+            $sevAtual = [Math]::Max(1, [Math]::Min(2, $AlertSeverity))
+            $state.LowSpaceOkSince = $null
+            $decisao = Get-PreventiveDiskDecision -Sent ([int]$state.LowSpaceSent) -LastWarning $state.LowSpaceLast -Severity $sevAtual -Sectors $AlertMetric -LastSeverity ([int]$state.LowSpaceSeverity) -LastSectors ([long]$state.LowSpaceMetric) -Now $agora -WorsenStep 2048
+            Save-TaskNotificationState -TaskName $stateTaskKey -State $state
+            if ($pref.NotifyOnFailure -ne $true) { return }
+            if (-not $decisao.Send) {
+                Log-Message "Aviso preventivo de espaco em disco suprimido (Zero Spam): $([int]$state.LowSpaceSent) de 2 e-mail(s) ja enviado(s). So volta a avisar se o espaco piorar."
+                return
+            }
+            if ($decisao.Worsened) { Log-Message "PIOROU: o espaco livre em disco diminuiu ainda mais desde o ultimo aviso. Novo aviso preventivo liberado." }
+            $hwOrdem = [int]$decisao.Order
+            $shouldSend = $true
+            $subjectTag = "[MEC AVISO ESPACO]"
+            $bannerBg = if ($sevAtual -ge 2) { "#dc2626" } else { "#d97706" }
+            $bannerType = if ($sevAtual -ge 2) { "ALERT" } else { "DISCOS" }
+            $driveLbl = if (-not [string]::IsNullOrWhiteSpace($SpaceDrivesLabel)) { $SpaceDrivesLabel.Trim() } else { "C:" }
+            $gravTxt = if ($sevAtual -ge 2) { "COM ESPACO CRITICO" } else { "COM POUCO ESPACO LIVRE" }
+            $gravAssunto = if ($sevAtual -ge 2) { "esta com espaco critico" } else { "esta com pouco espaco livre" }
+            if ($hwOrdem -eq 1 -and $decisao.Worsened) {
+                $statusTitle = "PIOROU: DISCO $driveLbl $gravTxt"
+                $assunto = "[MEC Shield] Piorou: espaco livre no disco $driveLbl diminuiu (backups seguem normais)"
+            } elseif ($hwOrdem -eq 1) {
+                $statusTitle = "AVISO DE ESPACO: DISCO $driveLbl $gravTxt"
+                $assunto = "[MEC Shield] Aviso de espaco: disco $driveLbl $gravAssunto (backups normais)"
+            } else {
+                $statusTitle = "ULTIMO LEMBRETE: DISCO $driveLbl CONTINUA $gravTxt"
+                $assunto = "[MEC Shield] Ultimo lembrete: disco $driveLbl continua com pouco espaco - nao vamos repetir"
+            }
         } elseif ($Status -eq "AVISO_HARDWARE" -and $PreventiveAudit) {
             # v2.2.79: aviso preventivo de disco (auditoria + CrystalDiskInfo). Escada propria:
             # no maximo 2 e-mails por problema; so volta a avisar se piorar.
@@ -3008,6 +3077,20 @@ function Send-BackupNotification {
             if ($ultimoBomHtml) { $topoSeguro += " &Uacute;ltimo backup v&aacute;lido: $ultimoBomHtml." }
             $topoFazer = "<strong>Ligar o servidor num nobreak</strong> (ou testar a bateria do que j&aacute; existe). Se n&atilde;o falta energia no local, <strong>trocar a fonte do servidor</strong>."
             $topoNota = if ($hwOrdem -le 1) { "Aviso 1 de no m&aacute;ximo 2. Se continuar, mandamos s&oacute; mais um lembrete daqui a 7 dias e depois paramos. Voltamos a avisar apenas se piorar." } else { "&Uacute;ltimo lembrete sobre este problema. N&atilde;o vamos repetir este e-mail; voltamos a avisar apenas se piorar." }
+        } elseif ($Status -eq "AVISO_ESPACO") {
+            $topoCor = if ($AlertSeverity -ge 2) { "#dc2626" } else { "#d97706" }
+            $driveLblRaw = if (-not [string]::IsNullOrWhiteSpace($SpaceDrivesLabel)) { $SpaceDrivesLabel.Trim() } else { "C:" }
+            $driveLblHtml = ConvertTo-HtmlSafe $driveLblRaw
+            $spaceBriefHtml = if (-not [string]::IsNullOrWhiteSpace($SpaceBrief)) { " (" + (ConvertTo-HtmlSafe $SpaceBrief.Trim()) + ")" } else { "" }
+            if ($SpaceAffectsBackup) {
+                $topoAconteceu = "O disco <strong>$driveLblHtml</strong> do servidor est&aacute; com pouco espa&ccedil;o livre$spaceBriefHtml. Este disco guarda o banco ou backups: liberar espa&ccedil;o agora evita falhas futuras."
+            } else {
+                $topoAconteceu = "O disco <strong>$driveLblHtml</strong> do servidor est&aacute; com pouco espa&ccedil;o livre$spaceBriefHtml. <strong>Nenhuma rotina de backup grava neste disco</strong>, mas o Windows pode ficar lento ou travar se o espa&ccedil;o acabar."
+            }
+            $topoSeguro = "<strong>SIM.</strong> Nenhum backup falhou: as c&oacute;pias continuam sendo salvas e conferidas normalmente."
+            if ($ultimoBomHtml) { $topoSeguro += " &Uacute;ltimo backup v&aacute;lido: $ultimoBomHtml." }
+            $topoFazer = "Quando puder, conectar no servidor e limpar arquivos desnecess&aacute;rios no disco indicado em <strong>ESPA&Ccedil;O NOS DISCOS</strong> abaixo (Downloads, lixeira, instaladores antigos)."
+            $topoNota = if ($hwOrdem -le 1) { "Aviso 1 de no m&aacute;ximo 2. Se nada mudar, mandamos s&oacute; mais um lembrete daqui a 7 dias e depois paramos. Voltamos a avisar apenas se o espa&ccedil;o diminuir ainda mais." } else { "&Uacute;ltimo lembrete sobre o espa&ccedil;o deste disco. N&atilde;o vamos repetir este e-mail; voltamos a avisar apenas se o espa&ccedil;o diminuir ainda mais." }
         } elseif ($Status -eq "AVISO") {
             $topoAconteceu = if ($null -ne $diag) { $diag.Titulo } else { ConvertTo-HtmlSafe $SubjectInfo }
             $topoSeguro = "<strong>SIM.</strong> Este aviso n&atilde;o impede o backup: a rotina continua normalmente."
@@ -3153,6 +3236,19 @@ function Send-BackupNotification {
                 $causaTexto = "O backup continua funcionando, mas algo na configura&ccedil;&atilde;o da tarefa <strong>$TaskNameHtml</strong> est&aacute; diferente do esperado: <em>$(ConvertTo-HtmlSafe $SubjectInfo)</em>."
                 $recActionsHtml = "<div style='margin-bottom:8px;'><strong>1.</strong> Conectar no servidor (AnyDesk <strong>$anyDeskId</strong> ou TeamViewer <strong>$teamViewerId</strong>).</div><div style='margin-bottom:8px;'><strong>2.</strong> Abrir o painel do <strong>MEC Shield</strong> e clicar em <em>Editar Tarefa</em> ($TaskNameHtml).</div><div style='margin-bottom:8px;'><strong>3.</strong> Conferir o caminho do banco do Sismotel e as pastas de destino, salvar e usar <em>Testar Conex&atilde;o</em>.</div><div><strong>4.</strong> Rodar a tarefa manualmente pelo painel para confirmar.</div>"
             }
+            $visualExtraErro = ""
+            if (-not [string]::IsNullOrWhiteSpace($VisualHtml)) {
+                $visualExtraErro = @"
+          <tr>
+            <td bgcolor='#111827' style='background-color:#111827; padding:8px 28px;'>
+              <table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' bgcolor='#1e293b' style='background-color:#1e293b; border:1px solid #334155; border-radius:8px; overflow:hidden;'>
+                <tr><td bgcolor='#0f172a' style='background-color:#0f172a; padding:11px 16px; border-bottom:1px solid #334155;'><span style='color:#38bdf8; font-size:12.5px; font-weight:800; text-transform:uppercase; letter-spacing:0.5px;'>[ ESPA&Ccedil;O NOS DISCOS DO SERVIDOR ]</span></td></tr>
+                <tr><td bgcolor='#1e293b' style='background-color:#1e293b; padding:16px 18px;'>$VisualHtml</td></tr>
+              </table>
+            </td>
+          </tr>
+"@
+            }
             $erroHtml = @"
           <tr>
             <td bgcolor='#111827' style='background-color:#111827; padding:8px 28px;'>
@@ -3165,6 +3261,7 @@ function Send-BackupNotification {
               </table>
             </td>
           </tr>
+          $visualExtraErro
           <tr>
             <td bgcolor='#111827' style='background-color:#111827; padding:8px 28px;'>
               <table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' bgcolor='#1e293b' style='background-color:#1e293b; border:1px solid #334155; border-radius:8px; overflow:hidden;'>
@@ -3177,17 +3274,26 @@ function Send-BackupNotification {
 "@
         }
 
-        # v2.2.79: aviso preventivo de disco = e-mail didatico. Cartoes coloridos por disco
-        # (estilo CrystalDiskInfo), passos curtos e o detalhe tecnico pequeno no fim.
+        # v2.2.79+: avisos preventivos (saude de disco, energia, espaco em disco) = e-mail didatico.
         $preventivoHtml = ""
-        if (($Status -eq "AVISO_HARDWARE" -and $PreventiveAudit) -or $Status -eq "AVISO_ENERGIA") {
+        if (($Status -eq "AVISO_HARDWARE" -and $PreventiveAudit) -or $Status -eq "AVISO_ENERGIA" -or $Status -eq "AVISO_ESPACO") {
             $ehEnergia = ($Status -eq "AVISO_ENERGIA")
-            $secTitulo = if ($ehEnergia) { "[ 3. DESLIGAMENTOS DOS &Uacute;LTIMOS 7 DIAS ]" } else { "[ 3. SA&Uacute;DE DOS DISCOS ]" }
-            $secLegenda = if ($ehEnergia) { "Lido do registro de eventos do Windows. Hist&oacute;rico completo no servidor: <code>C:\Microtecs\FIBS\logs\desligamentos.log</code>" } else { "Leitura autom&aacute;tica do CrystalDiskInfo (o mesmo resultado que aparece na tela do programa). <span style='color:#4ade80;'>&#9632;</span> Saud&aacute;vel &nbsp; <span style='color:#fbbf24;'>&#9632;</span> Aten&ccedil;&atilde;o &nbsp; <span style='color:#f87171;'>&#9632;</span> Cr&iacute;tico. Hist&oacute;rico: <code>C:\Microtecs\FIBS\logs\saude_discos.log</code>" }
-            $cardsBloco = if (-not [string]::IsNullOrWhiteSpace($VisualHtml)) { $VisualHtml } else { "<div style='color:#cbd5e1; font-size:14px;'>O CrystalDiskInfo n&atilde;o conseguiu ler os discos deste servidor. Veja os detalhes para o suporte abaixo.</div>" }
+            $ehEspaco = ($Status -eq "AVISO_ESPACO")
+            $secTitulo = if ($ehEnergia) { "[ 3. DESLIGAMENTOS DOS &Uacute;LTIMOS 7 DIAS ]" } elseif ($ehEspaco) { "[ 3. ESPA&Ccedil;O NOS DISCOS DO SERVIDOR ]" } else { "[ 3. SA&Uacute;DE DOS DISCOS ]" }
+            $secLegenda = if ($ehEnergia) { "Lido do registro de eventos do Windows. Hist&oacute;rico completo no servidor: <code>C:\Microtecs\FIBS\logs\desligamentos.log</code>" } elseif ($ehEspaco) { "Leitura autom&aacute;tica dos discos fixos do servidor. <span style='color:#4ade80;'>&#9632;</span> Saud&aacute;vel &nbsp; <span style='color:#fbbf24;'>&#9632;</span> Aten&ccedil;&atilde;o &nbsp; <span style='color:#f87171;'>&#9632;</span> Cr&iacute;tico." } else { "Leitura autom&aacute;tica do CrystalDiskInfo (o mesmo resultado que aparece na tela do programa). <span style='color:#4ade80;'>&#9632;</span> Saud&aacute;vel &nbsp; <span style='color:#fbbf24;'>&#9632;</span> Aten&ccedil;&atilde;o &nbsp; <span style='color:#f87171;'>&#9632;</span> Cr&iacute;tico. Hist&oacute;rico: <code>C:\Microtecs\FIBS\logs\saude_discos.log</code>" }
+            $cardsBloco = if (-not [string]::IsNullOrWhiteSpace($VisualHtml)) { $VisualHtml } elseif ($ehEspaco) { "<div style='color:#cbd5e1; font-size:14px;'>Veja o espa&ccedil;o livre de cada unidade nos detalhes abaixo.</div>" } else { "<div style='color:#cbd5e1; font-size:14px;'>O CrystalDiskInfo n&atilde;o conseguiu ler os discos deste servidor. Veja os detalhes para o suporte abaixo.</div>" }
             $passosPrev = "<div style='margin-bottom:8px;'><strong>1.</strong> Conectar no servidor (AnyDesk <strong>$anyDeskId</strong> ou TeamViewer <strong>$teamViewerId</strong>).</div>"
             $np = 2
-            if ($null -ne $diag) { foreach ($passo in $diag.Passos) { $passosPrev += "<div style='margin-bottom:8px;'><strong>$np.</strong> $passo</div>"; $np++ } }
+            if ($ehEspaco) {
+                $passosEspaco = @(
+                    "Abrir o Explorer (<strong>Este Computador</strong>) e conferir o disco marcado em amarelo ou vermelho acima.",
+                    "Apagar arquivos grandes que n&atilde;o sejam backup (pasta Downloads, Lixeira, instaladores antigos ou arquivos tempor&aacute;rios do Windows).",
+                    "Nenhuma a&ccedil;&atilde;o &eacute; necess&aacute;ria nas rotinas do MEC Shield: os backups continuam rodando normalmente nos discos com folga."
+                )
+                foreach ($passo in $passosEspaco) { $passosPrev += "<div style='margin-bottom:8px;'><strong>$np.</strong> $passo</div>"; $np++ }
+            } elseif ($null -ne $diag) {
+                foreach ($passo in $diag.Passos) { $passosPrev += "<div style='margin-bottom:8px;'><strong>$np.</strong> $passo</div>"; $np++ }
+            }
             $preventivoHtml = @"
           <tr>
             <td bgcolor='#111827' style='background-color:#111827; padding:8px 28px;'>
@@ -3367,7 +3473,7 @@ function Send-BackupNotification {
           </tr>
 
           <!-- CARD 3: DETALHES DE ERRO & CHECKLIST DO SUPORTE (SE FALHA CRITICA) -->
-          $(if (($Status -eq "AVISO_HARDWARE" -and $PreventiveAudit) -or $Status -eq "AVISO_ENERGIA") {
+          $(if (($Status -eq "AVISO_HARDWARE" -and $PreventiveAudit) -or $Status -eq "AVISO_ENERGIA" -or $Status -eq "AVISO_ESPACO") {
           $preventivoHtml
           } elseif (($Status -eq "FALHA" -or $Status -eq "AVISO" -or $Status -eq "AVISO_HARDWARE") -and $BodyDetails) {
           $erroHtml
@@ -3510,6 +3616,14 @@ function Send-BackupNotification {
                 $state.PwrCount = $AlertMetric
                 Save-TaskNotificationState -TaskName $TaskName -State $state
                 Log-Message "Aviso de desligamentos inesperados $hwOrdem de 2 enviado (no maximo 2 por problema; so volta se piorar)."
+            } elseif ($Status -eq "AVISO_ESPACO") {
+                $state.LowSpaceSent = $hwOrdem
+                $state.LowSpaceLast = (Get-Date).ToString("o")
+                $state.LowSpaceSeverity = [Math]::Max(1, [Math]::Min(2, $AlertSeverity))
+                $state.LowSpaceMetric = $AlertMetric
+                Save-TaskNotificationState -TaskName $stateTaskKey -State $state
+                $proxTxt = if ($hwOrdem -le 1) { "ultimo lembrete em 7 dias se nada mudar" } else { "nao repete mais; so avisa de novo se piorar" }
+                Log-Message "Aviso preventivo de espaco em disco $hwOrdem de 2 enviado ($proxTxt)."
             } elseif ($Status -eq "AVISO_HARDWARE" -and $PreventiveAudit) {
                 $state.PrevDiskSent = $hwOrdem
                 $state.PrevDiskLast = (Get-Date).ToString("o")
@@ -4682,13 +4796,23 @@ function Get-OptimalSandboxDir {
         }
     }
     
-    # Prioridade 2: O mesmo disco do banco (ex: C: quando so existe C:), DESDE QUE tenha espaco com folga
+    # Prioridade 2: O mesmo disco do banco (ex: C: quando so existe C:, ou D: quando C: esta cheio),
+    # DESDE QUE tenha espaco com folga. Nunca grava no $scriptDir se ele estiver em OUTRA unidade!
     $sameDrive = $drives | Where-Object { $_.Name -eq $dbDrive } | Select-Object -First 1
     if ($null -ne $sameDrive) {
         $freeMB = [math]::Round($sameDrive.AvailableFreeSpace / 1MB, 0)
         $reqDbDrive = Get-RequiredFreeMB -DbSizeMB $DbSizeMB -Factor 2.5 -MinMB 4096 -DriveTotalMB ($sameDrive.TotalSize / 1MB) -IsDbDrive $true
         if ($freeMB -ge $reqDbDrive) {
-            $sandboxPath = Join-Path $scriptDir "_temp_audit"
+            foreach ($c in $candidates) {
+                if ([System.IO.Path]::GetPathRoot($c) -ieq $sameDrive.Name) {
+                    $sandboxPath = Join-Path $c "_temp_audit"
+                    if (Test-WritableDirectory -Path $sandboxPath) {
+                        return (New-Object PSObject -Property @{ Path = $sandboxPath; Drive = $sameDrive.Name; FreeMB = $freeMB; RequiredMB = $reqDbDrive; Status = "OK" })
+                    }
+                }
+            }
+            $scriptRootAud = [System.IO.Path]::GetPathRoot($scriptDir)
+            $sandboxPath = if ($scriptRootAud -ieq $sameDrive.Name) { Join-Path $scriptDir "_temp_audit" } else { Join-Path $sameDrive.Name "BKP_SISMOTEL\_temp_audit" }
             if (Test-WritableDirectory -Path $sandboxPath) {
                 return (New-Object PSObject -Property @{ Path = $sandboxPath; Drive = $sameDrive.Name; FreeMB = $freeMB; RequiredMB = $reqDbDrive; Status = "OK" })
             }
@@ -5597,6 +5721,19 @@ function Invoke-DatabaseHealthAudit {
                 Save-TaskNotificationState -TaskName $TaskName -State $stPwr
             }
         }
+    } catch {}
+    # v2.2.80: saude preventiva do espaco livre nos discos fixos do servidor (ex.: C: apertado
+    # mesmo sem nenhuma rotina de backup apontada para ele). No maximo 2 avisos e para.
+    try {
+        $allCfgDests = @()
+        if ($null -ne $global:configData -and $null -ne $global:configData.Tasks) {
+            foreach ($tkSp in @($global:configData.Tasks)) {
+                if ($null -ne $tkSp.Destinations) { $allCfgDests += @($tkSp.Destinations) }
+            }
+        } elseif ($null -ne $task.Destinations) {
+            $allCfgDests = @($task.Destinations)
+        }
+        Invoke-LowDiskSpaceCheck -DbPath $liveDb -AllDestinations $allCfgDests -DbSizeMB $dbSizeMB | Out-Null
     } catch {}
     Save-AuditState -State $auditState
     Log-Message "--------------------------------------------------------------------------------"
@@ -6683,6 +6820,227 @@ function Get-ShutdownTimelineHtml {
     return $html
 }
 
+# Avalia o espaco livre de todos os discos fixos locais do servidor (testavel com -Drives).
+# Limiares:
+#   - Disco do banco: CRITICO < 8 GB (reserva Firebird), ATENCAO < 12 GB
+#   - Outros discos fixos (ex.: C: do Windows sem backup nele): CRITICO < 3 GB, ATENCAO < 8 GB
+# Devolve objeto com HasDanger, Severity (0..2), MetricMB (cresce conforme o espaco cai),
+# BackupAffected (bool), DrivesLabel, DrivesBrief, AllDrives, AffectedDrives e Summary.
+function Test-LowDiskSpaceDanger {
+    param(
+        [string]$DbPath = "",
+        [string[]]$Destinations = @(),
+        $Drives = $null
+    )
+    $dbRoot = ""
+    try { if (-not [string]::IsNullOrWhiteSpace($DbPath) -and -not $DbPath.StartsWith("\")) { $dbRoot = [System.IO.Path]::GetPathRoot($DbPath).ToUpperInvariant() } } catch {}
+    $sysRoot = ""
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($env:SystemDrive)) { $sysRoot = ($env:SystemDrive.TrimEnd('\', '/') + "\").ToUpperInvariant() }
+        else { $sysRoot = "C:\" }
+    } catch { $sysRoot = "C:\" }
+    $destRoots = @()
+    foreach ($d in @($Destinations)) {
+        try {
+            if (-not [string]::IsNullOrWhiteSpace($d) -and -not $d.StartsWith("\") -and -not (Test-IsGoogleDrivePath -Path $d)) {
+                $r = [System.IO.Path]::GetPathRoot($d).ToUpperInvariant()
+                if (-not [string]::IsNullOrWhiteSpace($r) -and ($destRoots -notcontains $r)) { $destRoots += $r }
+            }
+        } catch {}
+    }
+
+    $rawDrives = @()
+    if ($null -ne $Drives) {
+        $rawDrives = @($Drives)
+    } else {
+        try {
+            $rawDrives = @([System.IO.DriveInfo]::GetDrives() | Where-Object {
+                $_.IsReady -and ($_.DriveType -eq [System.IO.DriveType]::Fixed) -and ($_.TotalSize -gt 0) -and
+                (-not (Test-IsSystemReservedDrive -Path $_.Name)) -and (-not (Test-IsGoogleDrivePath -Path $_.Name))
+            })
+        } catch { $rawDrives = @() }
+    }
+
+    $avaliados = @()
+    $afetados = @()
+    $maxSev = 0
+    $worstFreeMB = [double]999999999
+    $backupAfetado = $false
+
+    foreach ($drv in $rawDrives) {
+        if ($null -eq $drv) { continue }
+        $root = ""
+        try { $root = "$($drv.Name)".Trim().ToUpperInvariant() } catch {}
+        if ([string]::IsNullOrWhiteSpace($root)) { continue }
+        if (-not $root.EndsWith("\")) { $root += "\" }
+        $letter = $root.TrimEnd('\')
+        $totalBytes = [double]0
+        $freeBytes = [double]0
+        try { $totalBytes = [double]$drv.TotalSize; $freeBytes = [double]$drv.AvailableFreeSpace } catch {}
+        if ($totalBytes -le 0) { continue }
+        $totalMB = [math]::Round($totalBytes / 1MB, 1)
+        $freeMB = [math]::Round($freeBytes / 1MB, 1)
+        $totalGB = [math]::Round($totalBytes / 1GB, 1)
+        $freeGB = [math]::Round($freeBytes / 1GB, 1)
+        $usedPct = [int][math]::Min(100, [math]::Max(0, [math]::Round((($totalBytes - $freeBytes) / $totalBytes) * 100, 0)))
+        $volLabel = ""
+        try { if (-not [string]::IsNullOrWhiteSpace("$($drv.VolumeLabel)")) { $volLabel = "$($drv.VolumeLabel)".Trim() } } catch {}
+
+        $isDb = (-not [string]::IsNullOrWhiteSpace($dbRoot) -and ($root -ieq $dbRoot))
+        $isBkp = ($destRoots -contains $root)
+        $isSys = ($root -ieq $sysRoot)
+
+        $sev = 0
+        $statusTxt = "SAUDAVEL"
+        if ($isDb) {
+            if ($freeMB -lt $script:MinFreeDbDiskMB) { $sev = 2; $statusTxt = "CRITICO" }
+            elseif ($freeMB -lt 12288) { $sev = 1; $statusTxt = "ATENCAO" }
+        } else {
+            if ($freeMB -lt 3072) { $sev = 2; $statusTxt = "CRITICO" }
+            elseif ($freeMB -lt 8192) { $sev = 1; $statusTxt = "ATENCAO" }
+        }
+
+        $item = New-Object PSObject -Property @{
+            Root          = $root
+            Letter        = $letter
+            VolumeLabel   = $volLabel
+            FreeMB        = $freeMB
+            TotalMB       = $totalMB
+            FreeGB        = $freeGB
+            TotalGB       = $totalGB
+            UsedPct       = $usedPct
+            IsDbDrive     = $isDb
+            IsBackupDest  = $isBkp
+            IsSystemDrive = $isSys
+            Severity      = $sev
+            Status        = $statusTxt
+        }
+        $avaliados += $item
+        if ($sev -gt 0) {
+            $afetados += $item
+            if ($sev -gt $maxSev) { $maxSev = $sev }
+            if ($freeMB -lt $worstFreeMB) { $worstFreeMB = $freeMB }
+            if ($isDb -or $isBkp) { $backupAfetado = $true }
+        }
+    }
+
+    $metricMB = if ($afetados.Count -gt 0) { [long][math]::Max(0, [math]::Round(15360 - $worstFreeMB, 0)) } else { [long]0 }
+    $lettersTxt = (@($afetados | ForEach-Object { $_.Letter }) -join ", ")
+    $briefParts = @($afetados | ForEach-Object { "$($_.Letter) $($_.FreeGB) GB livres de $($_.TotalGB) GB" })
+    $allParts = @($avaliados | ForEach-Object {
+        $pTxt = if ($_.IsDbDrive) { "banco" } elseif ($_.IsBackupDest) { "backup" } elseif ($_.IsSystemDrive) { "sistema" } else { "local" }
+        "$($_.Letter) [$($_.Status)/$pTxt]: $($_.FreeGB) GB livres de $($_.TotalGB) GB ($($_.UsedPct)% usado)"
+    })
+    $summary = if ($afetados.Count -gt 0) {
+        "Disco(s) com espaco baixo: $($briefParts -join '; '). Todos os discos: $($allParts -join ' | ')"
+    } else {
+        "Todos os discos fixos com espaco saudavel: $($allParts -join ' | ')"
+    }
+
+    return (New-Object PSObject -Property @{
+        HasDanger      = ($maxSev -gt 0)
+        Severity       = $maxSev
+        MetricMB       = $metricMB
+        BackupAffected = $backupAfetado
+        DrivesLabel    = $lettersTxt
+        DrivesBrief    = ($briefParts -join "; ")
+        AffectedDrives = $afetados
+        AllDrives      = $avaliados
+        Summary        = $summary
+    })
+}
+
+# Cartoes visuais (HTML de e-mail, so tabelas) do espaco livre em cada disco fixo do servidor.
+function Get-DiskSpaceCardsHtml {
+    param($SpaceCheck)
+    if ($null -eq $SpaceCheck -or $null -eq $SpaceCheck.AllDrives) { return "" }
+    $lista = @(@($SpaceCheck.AllDrives) | Where-Object { $null -ne $_ } | Sort-Object @{ Expression = { -([int]$_.Severity) } }, @{ Expression = { [double]$_.FreeMB } })
+    $html = ""
+    foreach ($d in $lista) {
+        $sev = [int]$d.Severity
+        $cor = "#16a34a"; $icone = "&#10004;"; $rotulo = "SAUD&Aacute;VEL"; $barCor = "#22c55e"
+        if ($sev -ge 2) {
+            $cor = "#dc2626"; $icone = "&#10006;"; $rotulo = "CR&Iacute;TICO"; $barCor = "#ef4444"
+        } elseif ($sev -eq 1) {
+            $cor = "#d97706"; $icone = "&#9888;"; $rotulo = "ATEN&Ccedil;&Atilde;O"; $barCor = "#f59e0b"
+        }
+        $papeis = @()
+        if ($d.IsDbDrive) { $papeis += "banco do Sismotel" }
+        if ($d.IsBackupDest) { $papeis += "backup" }
+        if ($d.IsSystemDrive -and $papeis.Count -eq 0) { $papeis += "Windows / sistema - sem backup configurado" }
+        elseif ($d.IsSystemDrive) { $papeis += "Windows" }
+        $papelHtml = if ($papeis.Count -gt 0) { " &nbsp;<span style='font-size:12px; color:#93c5fd; font-weight:700;'>($($papeis -join ' &bull; '))</span>" } else { "" }
+        $volTxt = if (-not [string]::IsNullOrWhiteSpace("$($d.VolumeLabel)")) { " - " + (ConvertTo-HtmlSafe "$($d.VolumeLabel)") } else { "" }
+        $pct = [int]$d.UsedPct
+        $explica = if ($sev -ge 2 -and $d.IsDbDrive) {
+            "Abaixo da folga m&iacute;nima de 8 GB do Firebird. Libere espa&ccedil;o para proteger o Sismotel."
+        } elseif ($sev -ge 2) {
+            "Espa&ccedil;o muito baixo: o Windows pode ficar lento ou falhar ao gravar logs e atualiza&ccedil;&otilde;es."
+        } elseif ($sev -eq 1 -and (-not $d.IsDbDrive) -and (-not $d.IsBackupDest)) {
+            "Pouco espa&ccedil;o livre. Nenhuma rotina de backup usa este disco, mas vale limpar quando poss&iacute;vel."
+        } elseif ($sev -eq 1) {
+            "Espa&ccedil;o ficando apertado. Vale liberar arquivos desnecess&aacute;rios antes que afete as rotinas."
+        } else {
+            "Espa&ccedil;o livre com boa folga. Nada a fazer."
+        }
+        $html += @"
+<table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' style='margin:0 0 10px 0; border:1px solid #334155; border-radius:8px; background-color:#0f172a;'>
+  <tr>
+    <td width='118' align='center' valign='middle' bgcolor='$cor' style='background-color:$cor; color:#ffffff; padding:14px 6px; border-radius:7px 0 0 7px;'>
+      <div style='font-size:28px; line-height:1;'>$icone</div>
+      <div style='font-size:13px; font-weight:800; margin-top:6px; letter-spacing:0.4px;'>$rotulo</div>
+      <div style='font-size:12px; margin-top:2px;'>$($d.FreeGB) GB livres</div>
+    </td>
+    <td valign='top' style='padding:12px 16px; color:#e2e8f0; font-size:14px; line-height:1.55;'>
+      <div style='font-weight:800; font-size:15px; color:#ffffff;'>Disco $($d.Letter)$volTxt$papelHtml</div>
+      <div style='margin-top:4px;'><strong>$($d.FreeGB) GB livres</strong> de $($d.TotalGB) GB ($pct% usado)</div>
+      <table role='presentation' border='0' cellpadding='0' cellspacing='0' width='100%' style='margin:6px 0; background-color:#1e293b; border-radius:4px;'>
+        <tr>
+          <td width='$pct%' height='8' bgcolor='$barCor' style='background-color:$barCor; border-radius:4px; font-size:1px; line-height:1px;'>&nbsp;</td>
+          <td height='8' style='font-size:1px; line-height:1px;'>&nbsp;</td>
+        </tr>
+      </table>
+      <div style='color:#cbd5e1; font-size:13px;'>$explica</div>
+    </td>
+  </tr>
+</table>
+"@
+    }
+    return $html
+}
+
+# Dispara (ou encerra) o aviso preventivo de espaco livre baixo em disco (no maximo 2 e-mails).
+function Invoke-LowDiskSpaceCheck {
+    param(
+        [string]$DbPath = "",
+        [string[]]$AllDestinations = @(),
+        [double]$DbSizeMB = 0,
+        $Drives = $null
+    )
+    $sp = Test-LowDiskSpaceDanger -DbPath $DbPath -Destinations $AllDestinations -Drives $Drives
+    Log-Message "[SAUDE ESPACO] $($sp.Summary)"
+    if ($sp.HasDanger) {
+        $cardsSp = ""
+        try { $cardsSp = Get-DiskSpaceCardsHtml -SpaceCheck $sp } catch {}
+        $detSp = "ALERTA PREVENTIVO DE ESPACO EM DISCO: $($sp.Summary)"
+        Send-BackupNotification -Status "AVISO_ESPACO" -SubjectInfo "Espaco em disco baixo ($($sp.DrivesLabel))" -BodyDetails $detSp -DbPath $DbPath -DbSize "$DbSizeMB" -AlertSeverity ([int]$sp.Severity) -AlertMetric ([long]$sp.MetricMB) -VisualHtml $cardsSp -SpaceDrivesLabel "$($sp.DrivesLabel)" -SpaceBrief "$($sp.DrivesBrief)" -SpaceAffectsBackup ([bool]$sp.BackupAffected)
+    } else {
+        try {
+            $stSp = Get-TaskNotificationState -TaskName "_SERVIDOR_ESPACO"
+            if ([int]$stSp.LowSpaceSent -gt 0) {
+                if ([string]::IsNullOrWhiteSpace("$($stSp.LowSpaceOkSince)")) {
+                    $stSp.LowSpaceOkSince = (Get-Date).ToString("o")
+                } elseif (((Get-Date) - [DateTime]::Parse("$($stSp.LowSpaceOkSince)")).TotalDays -ge 7) {
+                    $stSp.LowSpaceSent = 0; $stSp.LowSpaceLast = $null; $stSp.LowSpaceSeverity = 0; $stSp.LowSpaceMetric = -1; $stSp.LowSpaceOkSince = $null
+                    Log-Message "[SAUDE ESPACO] Discos com espaco saudavel ha 7 dias: aviso preventivo de espaco encerrado (sem e-mail)."
+                }
+                Save-TaskNotificationState -TaskName "_SERVIDOR_ESPACO" -State $stSp
+            }
+        } catch {}
+    }
+    return $sp
+}
+
 # Dados basicos do servidor para o check-up (WMI com limite de tempo).
 function Get-ServerSystemInfo {
     $info = New-Object PSObject -Property @{ Os = ""; Cpu = ""; RamGB = -1; RamFreeGB = -1; UptimeDays = -1 }
@@ -7008,34 +7366,113 @@ function Add-SuspectTempDir {
     }
 }
 
+# Coleta unidades locais fixas saudaveis (nao reservadas, nao Google Drive) e raizes locais
+# de outras tarefas configuradas, para que rotinas apenas de rede (ex.: BKP_EXTERNO) nao
+# fiquem presas ao C: quando outro disco local (ex.: D:) tem espaco de sobra.
+function Get-ExtraLocalTempRoots {
+    $roots = @()
+    try {
+        if ($null -ne $global:configData -and $null -ne $global:configData.Tasks) {
+            foreach ($tk in @($global:configData.Tasks)) {
+                if ($null -eq $tk.Destinations) { continue }
+                foreach ($d in @($tk.Destinations)) {
+                    if ([string]::IsNullOrWhiteSpace($d) -or $d.StartsWith("\") -or (Test-IsGoogleDrivePath -Path $d)) { continue }
+                    $r = [System.IO.Path]::GetPathRoot($d)
+                    if ([string]::IsNullOrWhiteSpace($r) -or -not (Test-Path $r)) { continue }
+                    if (Test-IsSystemReservedDrive -Path $r) { continue }
+                    if ($roots -notcontains $r) { $roots += $r }
+                }
+            }
+        }
+    } catch {}
+    try {
+        $fixed = @([System.IO.DriveInfo]::GetDrives() | Where-Object {
+            $_.IsReady -and ($_.DriveType -eq [System.IO.DriveType]::Fixed) -and ($_.TotalSize -gt 0) -and
+            (-not (Test-IsSystemReservedDrive -Path $_.Name)) -and (-not (Test-IsGoogleDrivePath -Path $_.Name))
+        })
+        foreach ($drv in $fixed) {
+            $r = "$($drv.Name)"
+            if (-not [string]::IsNullOrWhiteSpace($r) -and ($roots -notcontains $r)) { $roots += $r }
+        }
+    } catch {}
+    return @($roots)
+}
+
 # Escolhe a pasta temporaria (FBK + GZ). Ordem:
-#   1) destino local em OUTRO DISCO FISICO que o do banco (e sem SMART acusando falha)
-#   2) destino local em outra particao (letra diferente do banco)
-#   3) qualquer destino local (inclusive o disco do banco, com a folga de 8 GB)
-#   4) a pasta do sistema (temp_backup)
-#   5) uma pasta suspeita, se for a unica com espaco (melhor que ficar sem backup)
+#   1) destino local da tarefa em OUTRO DISCO FISICO que o do banco (sem SMART falhando)
+#   2) destino local da tarefa em outra particao (letra diferente do banco)
+#   3) qualquer destino local da tarefa (inclusive o disco do banco, com a folga de 8 GB)
+#   4) a pasta do sistema (temp_backup), se estiver fora do disco do banco
+#   5) outro disco fixo local (ExtraRoots, fora do banco: outro disco fisico -> outra particao)
+#   6) a pasta do sistema (temp_backup), se estiver no mesmo disco do banco
+#   7) o proprio disco do banco (FIBS_TEMP, com a folga fixa de 8 GB) - evita que BKP_EXTERNO
+#      trave por causa de C: apertado quando D: (banco) tem centenas de GB livres
+#   8) uma pasta suspeita, se for a unica com espaco (melhor que ficar sem backup)
 # Cada candidato so vale se tiver espaco e aceitar gravacao de fato. -ExcludeRoots
 # tira unidades da disputa (rodada 2 em outro disco/particao).
 function Select-BackupTempDir {
-    param([string[]]$Destinations, [string]$DbDrive, [double]$DbSizeMB, [string[]]$ExcludeRoots = @())
+    param([string[]]$Destinations, [string]$DbDrive, [double]$DbSizeMB, [string[]]$ExcludeRoots = @(), [string[]]$ExtraRoots = @())
     $recusadas = @()
     $suspeitasPuladas = @()
+    $skippedSysLowSpace = $false
     $locais = @($Destinations | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and -not $_.StartsWith("\") -and -not (Test-IsGoogleDrivePath -Path $_) })
+    $extras = @($ExtraRoots | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and -not $_.StartsWith("\") -and -not (Test-IsGoogleDrivePath -Path $_) -and -not (Test-IsSystemReservedDrive -Path $_) })
+    $dbCands = @()
+    if (-not [string]::IsNullOrWhiteSpace($DbDrive) -and -not $DbDrive.StartsWith("\") -and (Test-Path $DbDrive) -and -not (Test-IsSystemReservedDrive -Path $DbDrive) -and -not (Test-IsGoogleDrivePath -Path $DbDrive)) {
+        $dbCands = @($DbDrive)
+    }
     $dbDisk = Get-PhysicalDiskOfPath -Path $DbDrive
     $smart = if ($null -ne $dbDisk) { Get-SmartPredictFailureMap } else { @{} }
 
-    foreach ($passo in @("DISCO_FISICO", "PARTICAO", "QUALQUER")) {
-        if ($passo -eq "DISCO_FISICO" -and $null -eq $dbDisk) { continue }
-        foreach ($candDest in $locais) {
+    $fallbackTemp = Join-Path $scriptDir "temp_backup"
+    $fbRoot = [System.IO.Path]::GetPathRoot($fallbackTemp)
+    $fbIsDbDrive = (-not [string]::IsNullOrWhiteSpace($fbRoot) -and -not [string]::IsNullOrWhiteSpace($DbDrive) -and ($fbRoot -ieq $DbDrive))
+    $fbFreeOk = $false
+    if (-not [string]::IsNullOrWhiteSpace($fbRoot) -and ($ExcludeRoots -notcontains $fbRoot) -and (Test-Path $fbRoot)) {
+        if ((Get-DriveFreeMB -Path $fallbackTemp) -ge (Get-ProcessingRequiredMB -Path $fallbackTemp -DbDrive $DbDrive -DbSizeMB $DbSizeMB -Factor 1.5)) {
+            $fbFreeOk = $true
+        } else {
+            $skippedSysLowSpace = $true
+        }
+    }
+
+    $etapas = @(
+        @{ Passo = "DISCO_FISICO";        Fonte = $locais;  Tipo = "CAND" }
+        @{ Passo = "PARTICAO";            Fonte = $locais;  Tipo = "CAND" }
+        @{ Passo = "QUALQUER";            Fonte = $locais;  Tipo = "CAND" }
+        @{ Passo = "PASTA_SISTEMA_OUTRO"; Fonte = @();      Tipo = "SYS_OUTRO" }
+        @{ Passo = "EXTRA_DISCO_FISICO";  Fonte = $extras;  Tipo = "CAND" }
+        @{ Passo = "EXTRA_PARTICAO";      Fonte = $extras;  Tipo = "CAND" }
+        @{ Passo = "PASTA_SISTEMA_BANCO"; Fonte = @();      Tipo = "SYS_BANCO" }
+        @{ Passo = "DISCO_DO_BANCO";      Fonte = $dbCands; Tipo = "CAND" }
+    )
+
+    foreach ($et in $etapas) {
+        $passo = $et.Passo
+        if ($et.Tipo -eq "SYS_OUTRO" -or $et.Tipo -eq "SYS_BANCO") {
+            if ($et.Tipo -eq "SYS_OUTRO" -and $fbIsDbDrive) { continue }
+            if ($et.Tipo -eq "SYS_BANCO" -and -not $fbIsDbDrive) { continue }
+            if ($fbFreeOk) {
+                if (Test-SuspectTempDir -Path $fallbackTemp) {
+                    if ($suspeitasPuladas -notcontains $fallbackTemp) { $suspeitasPuladas += $fallbackTemp }
+                } elseif (Test-WritableDirectory -Path $fallbackTemp) {
+                    return @{ Dir = $fallbackTemp; Recusadas = $recusadas; Criterio = "PASTA_DO_SISTEMA"; SkippedSystemLowSpace = $skippedSysLowSpace }
+                }
+            }
+            continue
+        }
+
+        if (($passo -eq "DISCO_FISICO" -or $passo -eq "EXTRA_DISCO_FISICO") -and $null -eq $dbDisk) { continue }
+        foreach ($candDest in @($et.Fonte)) {
             $candDrive = [System.IO.Path]::GetPathRoot($candDest)
             if ([string]::IsNullOrWhiteSpace($candDrive) -or -not (Test-Path $candDrive)) { continue }
             if ($ExcludeRoots -contains $candDrive) { continue }
-            if ($passo -eq "DISCO_FISICO") {
+            if ($passo -eq "DISCO_FISICO" -or $passo -eq "EXTRA_DISCO_FISICO") {
                 $cd = Get-PhysicalDiskOfPath -Path $candDrive
                 if ($null -eq $cd -or $cd.Index -eq $dbDisk.Index) { continue }
                 if ((Test-SmartPredictFailure -Disk $cd -Map $smart) -eq $true) { continue }
-            } elseif ($passo -eq "PARTICAO") {
-                if ($candDrive -eq $DbDrive) { continue }
+            } elseif ($passo -eq "PARTICAO" -or $passo -eq "EXTRA_PARTICAO") {
+                if ($candDrive -ieq $DbDrive) { continue }
             }
             if ((Get-DriveFreeMB -Path $candDrive) -lt (Get-ProcessingRequiredMB -Path $candDrive -DbDrive $DbDrive -DbSizeMB $DbSizeMB -Factor 1.5)) { continue }
             $candidateTemp = Join-Path $candDrive "FIBS_TEMP"
@@ -7045,31 +7482,19 @@ function Select-BackupTempDir {
                 continue
             }
             if (Test-WritableDirectory -Path $candidateTemp -Hide) {
-                return @{ Dir = $candidateTemp; Recusadas = $recusadas; Criterio = $passo }
+                return @{ Dir = $candidateTemp; Recusadas = $recusadas; Criterio = $passo; SkippedSystemLowSpace = $skippedSysLowSpace }
             }
             $recusadas += $candidateTemp
-        }
-    }
-
-    $fallbackTemp = Join-Path $scriptDir "temp_backup"
-    $fbRoot = [System.IO.Path]::GetPathRoot($fallbackTemp)
-    if ($ExcludeRoots -notcontains $fbRoot) {
-        if ((Get-DriveFreeMB -Path $fallbackTemp) -ge (Get-ProcessingRequiredMB -Path $fallbackTemp -DbDrive $DbDrive -DbSizeMB $DbSizeMB -Factor 1.5)) {
-            if (Test-SuspectTempDir -Path $fallbackTemp) {
-                if ($suspeitasPuladas -notcontains $fallbackTemp) { $suspeitasPuladas += $fallbackTemp }
-            } elseif (Test-WritableDirectory -Path $fallbackTemp) {
-                return @{ Dir = $fallbackTemp; Recusadas = $recusadas; Criterio = "PASTA_DO_SISTEMA" }
-            }
         }
     }
 
     foreach ($s in $suspeitasPuladas) {
         $hide = ((Split-Path $s -Leaf) -eq "FIBS_TEMP")
         if (Test-WritableDirectory -Path $s -Hide:$hide) {
-            return @{ Dir = $s; Recusadas = $recusadas; Criterio = "SUSPEITA" }
+            return @{ Dir = $s; Recusadas = $recusadas; Criterio = "SUSPEITA"; SkippedSystemLowSpace = $skippedSysLowSpace }
         }
     }
-    return @{ Dir = $null; Recusadas = $recusadas; Criterio = "" }
+    return @{ Dir = $null; Recusadas = $recusadas; Criterio = ""; SkippedSystemLowSpace = $skippedSysLowSpace }
 }
 
 # Ultimo recurso (v2.2.61): quando todas as rodadas falham na conferencia, guarda o GZ
@@ -7421,6 +7846,38 @@ if ($env:MECSHIELD_LIBRARY_MODE -eq "1") { return }
 # ==============================================================================
 
 Convert-PlainPasswordsInConfig
+
+# INTERCEPTADOR: RESET DO ESTADO DE BOAS-VINDAS (-ResetWelcomeState)
+if ($ResetWelcomeState) {
+    Reset-WelcomeEmailState
+    exit 0
+}
+
+# INTERCEPTADOR: ENVIO MANUAL DE BOAS-VINDAS / CHECK-UP (-SendWelcomeEmail)
+if ($SendWelcomeEmail) {
+    Log-Message "======================================================"
+    Log-Message "SOLICITACAO RECEBIDA: Enviando e-mail de Boas-Vindas / Check-up (-SendWelcomeEmail)..."
+    $global:configData = Read-ConfigData
+    $global:mailSent = $false
+    Send-WelcomeEmail
+    if ($global:mailSent) {
+        $stFile = Join-Path $scriptDir "fibs_state.json"
+        if (Test-Path $stFile) {
+            $st = Read-JsonStateSafe -Path $stFile
+            if ($null -ne $st) {
+                $st.WelcomeEmailSent = $true
+                try { Invoke-WithMecLock -Name "State" -Script { Save-JsonState -Path $stFile -Data $st -Depth 5 } } catch {}
+            }
+        }
+        Log-Message "E-mail de Boas-Vindas entregue com sucesso."
+        Log-Message "======================================================"
+        exit 0
+    } else {
+        Log-Message "ATENCAO: Nao foi possivel entregar o e-mail de Boas-Vindas."
+        Log-Message "======================================================"
+        exit 1
+    }
+}
 
 # INTERCEPTADOR: EXECUCAO DE AUDITORIA (-RunAuditOnly)
 # O servico chama com -ScheduledAudit (uma vez por dia, respeitando a data da ultima
@@ -7916,36 +8373,58 @@ foreach ($d in $resolvedDestList) {
 
 $tempDir = $null
 $dbDrive = [System.IO.Path]::GetPathRoot($dbPath)
+$extraTempRoots = @(Get-ExtraLocalTempRoots)
 
 # Exige espaco para o FBK + GZ (1.5x o banco) mais a reserva do disco
 # (Get-ProcessingRequiredMB): 5 GB, ou 8 GB no disco do banco.
 # Ordem (Select-BackupTempDir): destino local em OUTRO DISCO FISICO -> outra particao
-# -> qualquer destino local -> pasta do sistema. Pastas marcadas como suspeitas
-# (leitura instavel nos ultimos 7 dias) so sao usadas se nada mais servir.
-$selTemp = Select-BackupTempDir -Destinations $resolvedDestList -DbDrive $dbDrive -DbSizeMB $dbSizeMB
+# -> qualquer destino local -> pasta do sistema (se fora do banco) -> outros discos fixos
+# -> pasta do sistema -> proprio disco do banco (8 GB reserva). Pastas marcadas como
+# suspeitas (leitura instavel nos ultimos 7 dias) so sao usadas se nada mais servir.
+$selTemp = Select-BackupTempDir -Destinations $resolvedDestList -DbDrive $dbDrive -DbSizeMB $dbSizeMB -ExtraRoots $extraTempRoots
 $tempDir = $selTemp.Dir
 $pastasRecusadas = @($selTemp.Recusadas)
 if ($selTemp.Criterio -eq "SUSPEITA") {
     Log-Message "Aviso: so a pasta temporaria marcada como suspeita ($tempDir) tem espaco. Usando mesmo assim (melhor que ficar sem backup)."
+}
+if ($null -ne $tempDir -and $selTemp.SkippedSystemLowSpace -eq $true) {
+    $sysRootLog = [System.IO.Path]::GetPathRoot($scriptDir)
+    Log-Message "Aviso preventivo: $sysRootLog esta com espaco baixo para temporarios; rotina desviada automaticamente para '$tempDir' ($($selTemp.Criterio)) sem interromper o backup."
+    try {
+        $allDestsSp = @()
+        if ($null -ne $global:configData -and $null -ne $global:configData.Tasks) {
+            foreach ($tkSp in @($global:configData.Tasks)) {
+                if ($null -ne $tkSp.Destinations) { $allDestsSp += @($tkSp.Destinations) }
+            }
+        } else { $allDestsSp = @($resolvedDestList) }
+        Invoke-LowDiskSpaceCheck -DbPath $dbPath -AllDestinations $allDestsSp -DbSizeMB $dbSizeMB | Out-Null
+    } catch {}
 }
 
 if ($null -eq $tempDir) {
     # Nenhuma unidade serviu: diz disco por disco quanto tem e quanto precisaria
     $discos = @()
     $vistos = @()
-    foreach ($p in (@($resolvedDestList | Where-Object { -not $_.StartsWith("\\") }) + @($scriptDir))) {
+    $todosCands = @($resolvedDestList | Where-Object { -not $_.StartsWith("\\") }) + @($scriptDir) + @($extraTempRoots) + @($dbDrive)
+    foreach ($p in $todosCands) {
+        if ([string]::IsNullOrWhiteSpace($p)) { continue }
         $r = [System.IO.Path]::GetPathRoot($p)
         if ([string]::IsNullOrWhiteSpace($r) -or ($vistos -contains $r) -or -not (Test-Path $r)) { continue }
         $vistos += $r
         $livreGB = [math]::Round((Get-DriveFreeMB -Path $r) / 1024, 1)
         $precisaGB = [math]::Round((Get-ProcessingRequiredMB -Path $r -DbDrive $dbDrive -DbSizeMB $dbSizeMB -Factor 1.5) / 1024, 1)
-        $tipo = if ($r -eq $dbDrive) { " (disco do banco)" } else { "" }
+        $tipo = if ($r -ieq $dbDrive) { " (disco do banco)" } else { "" }
         $discos += "$r$tipo tem $livreGB GB livres e precisa de $precisaGB GB"
     }
     $recusaTxt = if ($pastasRecusadas.Count -gt 0) { " Pastas que nao aceitaram gravacao: $($pastasRecusadas -join ', ')." } else { "" }
     $errMsg = "ALERTA PREVENTIVO DE SEGURANCA: Espaco em disco insuficiente para gerar o backup com seguranca. $($discos -join '; ').$recusaTxt Regra: 1.5x o banco ($([math]::Round($dbSizeMB * 1.5 / 1024, 1)) GB) + reserva de 5 GB (8 GB no disco do banco). A rotina foi interrompida para proteger o banco Firebird."
     Log-Message $errMsg
-    Send-BackupNotification -Status "FALHA" -SubjectInfo "Espaco em Disco Critico ($TaskName)" -BodyDetails $errMsg -DbPath $dbPath -DbSize "$dbSizeMB"
+    $cardsFalhaSp = ""
+    try {
+        $spFalha = Test-LowDiskSpaceDanger -DbPath $dbPath -Destinations $resolvedDestList
+        $cardsFalhaSp = Get-DiskSpaceCardsHtml -SpaceCheck $spFalha
+    } catch {}
+    Send-BackupNotification -Status "FALHA" -SubjectInfo "Espaco em Disco Critico ($TaskName)" -BodyDetails $errMsg -DbPath $dbPath -DbSize "$dbSizeMB" -FreeSpaceInfo ($discos -join " | ") -VisualHtml $cardsFalhaSp
     Exit-BackupLock
     exit 1
 }
@@ -7958,6 +8437,12 @@ $pastasTemp = @($tempDir, (Join-Path $scriptDir "temp_backup"))
 foreach ($candDest in $resolvedDestList) {
     if (-not $candDest.StartsWith("\") -and -not (Test-IsGoogleDrivePath -Path $candDest)) {
         $pastasTemp += (Join-Path ([System.IO.Path]::GetPathRoot($candDest)) "FIBS_TEMP")
+    }
+}
+foreach ($er in @($extraTempRoots + @($dbDrive))) {
+    if (-not [string]::IsNullOrWhiteSpace($er) -and -not $er.StartsWith("\") -and (Test-Path $er)) {
+        $pt = Join-Path ([System.IO.Path]::GetPathRoot($er)) "FIBS_TEMP"
+        if ($pastasTemp -notcontains $pt) { $pastasTemp += $pt }
     }
 }
 Clear-StaleBackupTemp -Directories $pastasTemp
@@ -8115,7 +8600,7 @@ for ($attempt = 1; $attempt -le $retryCount; $attempt++) {
             if (-not [string]::IsNullOrWhiteSpace($oldRoot) -and ($oldRoot -ine $sysRoot) -and ($gbakExcludedRoots -notcontains $oldRoot)) {
                 $gbakExcludedRoots += $oldRoot
             }
-            $altGbakTemp = Select-BackupTempDir -Destinations $resolvedDestList -DbDrive $dbDrive -DbSizeMB $dbSizeMB -ExcludeRoots $gbakExcludedRoots
+            $altGbakTemp = Select-BackupTempDir -Destinations $resolvedDestList -DbDrive $dbDrive -DbSizeMB $dbSizeMB -ExcludeRoots $gbakExcludedRoots -ExtraRoots $extraTempRoots
             if ($null -ne $altGbakTemp.Dir -and $altGbakTemp.Dir -ine $oldTempDir) {
                 $tempDir = $altGbakTemp.Dir
                 $tempFbk = Join-Path $tempDir "$basePrefix-$seqStr.fbk"
@@ -8276,7 +8761,7 @@ if (-not $compSuccessFinal) {
         $rodada1Diag = $diagOrigem
         Log-Message "RODADA $rodada de $rodadaMax falhou na integridade ($lastCompError). Refazendo a rodada completa (gbak + compactacao) para nao ficar sem backup..."
         $excludeRodada2 = @($gbakExcludedRoots + [System.IO.Path]::GetPathRoot($tempDir)) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
-        $alt = Select-BackupTempDir -Destinations $resolvedDestList -DbDrive $dbDrive -DbSizeMB $dbSizeMB -ExcludeRoots $excludeRodada2
+        $alt = Select-BackupTempDir -Destinations $resolvedDestList -DbDrive $dbDrive -DbSizeMB $dbSizeMB -ExcludeRoots $excludeRodada2 -ExtraRoots $extraTempRoots
         if ($null -ne $alt.Dir) {
             $tempDir = $alt.Dir
             Log-Message "Rodada $($rodada + 1): usando pasta temporaria alternativa em outro disco/particao: $tempDir"
