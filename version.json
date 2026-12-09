@@ -1,11 +1,11 @@
 {
-    "version":  "2.2.80",
-    "releaseDate":  "2026-12-08",
+    "version":  "2.2.81",
+    "releaseDate":  "2026-12-09",
     "minEngineVersion":  "2.1.0",
     "downloadUrl":  "https://raw.githubusercontent.com/digaooliveira96-debug/fibs-shield-updates/main/backup_engine.ps1",
     "setupUrl":  "https://raw.githubusercontent.com/digaooliveira96-debug/fibs-shield-updates/main/MEC_Shield_Setup.exe",
-    "changelog":  "1. Desvio automatico de pasta temporaria (BKP_EXTERNO/UNC): quando C: esta apertado e nao recebe backups, o motor desvia os temporarios para outro disco fixo livre ou para o disco do banco (mantendo a folga fixa de 8 GB do Firebird), evitando falsas falhas de falta de espaco.\\n2. Novo aviso preventivo de espaco em disco (AVISO_ESPACO, Zero Spam): informa a saude do espaco livre em C: e demais discos com cartoes visuais no maximo 2 vezes (agora e +7 dias) e para, voltando a avisar apenas se piorar.\\n3. Correcao da sandbox de auditoria (03:30) para gravar sempre no disco validado.\\n4. Reset automatico de boas-vindas no instalador, suporte a -SendWelcomeEmail/-ResetWelcomeState e resolucao aprimorada de compartilhamentos UNC.",
-    "setupSha256":  "F974DA343B1E4B38E9B627F02478E8AC562F367ECEE696148F87CF606491FAAD",
-    "engineSha256":  "93463491944AA1310EE644FA1860CA7FD6D25718F0BEF5B5A37525AB21AD7E36",
-    "signature":  "mOEIKlL2DmeWISC5jgMlk6W1dEg4sJPF4cutulyTFk2MW1VUCaX9FfaL2rJRpI3YM08yurRXlsfJjuMG2B3PE0KKh0+YI1z6VKCj6sIgt4hAtMCp2kSCAuAq1po6e6fkVZFZnzt1SxOxm55nxz2AjuYWveVk17FQ+Zdyd4k9Y/2TrD6mbr4eONr9dpiI/WW81vOzleSCYmXJUUHxhbqPDpB5pd2i7RtM5yLRK4+TTq+UJhOShpcrxH1pjXJmytld3OUsqssU5EdkXq1wxWOEEJqNoGhUUj5km2TulGM1aPnEBReH1KJE2SCko6QiLpsqXe4PbTH9vn4izsUytbhrM4gm3ZrXBBxXgqGUWrvhd/WXBDU8Qp/lU5/Rf1m/rr3KIe81EmJll6Rqbh6RZ08lcNYnkVE/whDWTIHiid47wArJEEJa+4+qLfigjOI2LPxn8O3Er3IRlTz2CZQsqLUr6QwWfNIDDPWssNX6wD8iwEQfIedte7rBNQKnh7/0wM7U"
+    "changelog":  "1. Correcao Zero Spam no LiveUpdate: atualizacoes silenciosas (/VERYSILENT) nunca mais resetam o e-mail de Boas-Vindas (Reset-WelcomeEmailState roda apenas em instalacoes manuais de tecnico).\\n2. Mantem todas as melhorias da v2.2.80 (desvio automatico de temp quando C: esta apertado, AVISO_ESPACO com maximo de 2 avisos e correcao da sandbox 03:30) e remove UTF-8 BOM do motor para validacao SHA-256 byte-a-byte.",
+    "setupSha256":  "4F24774FB5388C5C8E57BA77F9B602067673B9888367ECAC2BC2D7110E4B732C",
+    "engineSha256":  "754D5EEF4854AB101056C037C35533699BA68EB580E0048F521D4853DAC7CB13",
+    "signature":  "RC9sUOdolNBJs1OYw+6AHj2TbeUTb0sxvTkC7RCyTVfnSzBJB7fYjCAkjMJQ/Vh9QSpctQLMvjl/MTXA6ba4GG2ynVBmYLXYfrbtHYjTG6dc5e8TglZmGhoSGT/2rAJn/ZakYiLtBrOojPdwOPQD9v9Qkrlf43RS53w9aZOF3EqWqEkh4iV3dsqT6hBn5RAqufT5CasJQmnZkzkhGmm1YC+Ty1RS0rWIsTQvx8uTrXiFii/RHiI4lbBOklLRzyxGml1lrs2zKJ/ZNYHzqfojFj9C5cUu4b3biNlqhH2RtW+4FdZkPGqxWcImLLn/8kXsfLZYpOofGRBdAOM+hiWA2M4jSoatQ2w0h8YV8dCOd4RlNeCsnfiF6s4QJekPjn8YJezHLahT3lfMK5zZxq+4HvuTHXVabu+1aQvUgoVaMbkFOWb8RTUBE/oz7j9MzC1iHlZPVGNyCKDD5WDM65MPcIhYNJx8ODxBOnLyJNJ8BAt2k/tMF4jQ7MyqpsRXdEIr"
 }
